@@ -1,7 +1,7 @@
 ---
 name: blueprint
 description: Build reproducible product and platform evidence reports.
-version: 1.3.0
+version: 1.4.0
 triggers:
   - blueprint
   - run it through the blueprint
@@ -37,13 +37,22 @@ tested and what failed, what got fixed, and what to do next. The repo can regene
 If the user has earlier blueprints (other repos with `docs/blueprint/`), read one before writing a
 new page and match its depth. The two flavours below describe what each kind contains.
 
-## Agent compatibility and prerequisites
+## Host & agent compatibility
 
-This skill works in Claude Code and Hermes Agent. Hermes loads it with `skill_view("blueprint")`;
-use `terminal` for harness commands, `read_file` / `search_files` for repo evidence, and
-`vision_analyze` for screenshot review when available. Other agents use their equivalent tools.
-Resolve `scripts/`, `templates/`, and `references/` relative to this skill's installed directory.
-Never assume Claude-only tools, a publisher, or another skill exists.
+Same workflow, host-specific tools. Record the host in the report.
+
+| Host | Install / load | Terminal · files · pixels |
+|---|---|---|
+| **Claude Code** | `~/.claude/skills/blueprint` | Bash · Read/Grep · native image reading |
+| **Hermes Agent** | `~/.hermes/skills/blueprint`, `skill_view("blueprint")` | `terminal` · `read_file`/`search_files` · `vision_analyze` |
+| **OpenCode** | `~/.config/opencode/skills/blueprint` (Windows: `%USERPROFILE%\.config\opencode\skills\blueprint`) | shell · read/grep · native image reading |
+| **T3 Code** | Point the agent at this directory and `SKILL.md` | shell · read/grep · native image reading · `delegate_task` on a vision model |
+| **Antigravity** | Load `SKILL.md`; `/swarm` for parallel lanes | shell · read/grep · native image reading |
+| **Codex** | Give it `SKILL.md`; resolve paths from the installed dir | shell · read/grep · image reading where enabled |
+
+Resolve `scripts/`, `templates/`, and `references/` relative to this skill's installed directory, not
+the project being audited. Never assume a Claude-only tool, a publisher, or another skill exists.
+Report unavailable capabilities as blocked, not passed.
 
 - Browser harness: the repo's Playwright dependency, Chrome, and an isolated app/test profile.
 - Media helpers: Python + Pillow; ffmpeg for video helpers.
@@ -51,15 +60,26 @@ Never assume Claude-only tools, a publisher, or another skill exists.
   `scripts/visual_evidence.py` turns a capture report's PNGs into contact sheets, inspection
   crops, sampled animation GIFs, and matched before/after comparisons.
   `scripts/visual_blueprint.py` runs capture→gallery→opt-in review→finding history in one command.
-  Manual review stays pending and exits 2; it never silently becomes a visual pass.
 - Native desktop windows (optional): any screenshot driver that can target an exact
-  `(pid, window_id)`, such as `cua-driver`. Run it on the host
-  machine, not inside a VM/container.
+  `(pid, window_id)`, such as `cua-driver`. Run it on the host machine, not inside a VM/container.
+- Windows: use PowerShell equivalents (`py -3`, `$env:BLUEPRINT`); for POSIX-tested repos run the
+  harness in a WSL/Linux mirror rather than treating native-Windows shell errors as product bugs.
+
+**Where the pixels go** (pick one reviewer per pass and say which):
+
+- **Native agent image reading** (Claude Code, OpenCode, T3 Code, Antigravity, Codex): pixels go to
+  the agent's own model provider; keep the session's image reading in the loop.
+- **T3 Code `delegate_task`** on a vision-capable model: pixels go to that model's provider.
+- **Optional `agy` CLI** (`--reviewer agy`): a bounded, image-only review; pixels go to its provider.
+- **Local/offline vision models** via `--review-json`: you or a local model inspect the gallery and
+  import structured JSON; pixels never leave the machine.
+
+Manual review stays pending and exits 2; it never silently becomes a visual pass.
 
 Do not clear a user's localStorage, pair accounts, send messages, upload screenshots, publish, or
 take over their mouse/keyboard as part of a capture-only request. Use explicit, non-sensitive
-fixtures. Model-based screenshot review sends pixels to that model's provider; review only
-approved, non-sensitive images. Report unavailable capabilities as blocked, not passed.
+fixtures. Review only approved, non-sensitive images. Report unavailable capabilities as blocked,
+not passed.
 
 ## Visual improvement loop (required for anything with a UI or visual output)
 
@@ -74,8 +94,10 @@ Blueprint. Take images, open their pixels, use what they show, then re-capture.*
    evidence, and measure subject-specific checks. Missing screenshots are a failed capture,
    not a reason to ship a report without them. Start an isolated lab when one is available.
 3. **Actually look.** Open every contact sheet and inspect the raw crop for anything suspicious.
-   Use your own image reading, `vision_analyze`, or a bounded image-only model review (`agy`). Track which sheets/image IDs were
-   reviewed; file metadata or model prose without image access never counts as visual review.
+   Use native image reading, `vision_analyze`, T3 `delegate_task` on a vision model, a bounded
+   image-only `agy` review, or a local/offline model imported via `--review-json`. Track which
+   sheets/image IDs were reviewed; file metadata or model prose without image access never counts
+   as visual review.
 4. **Write actionable findings.** Each finding needs an image ID/time and hash, visible issue,
    impact, concrete proposed fix, and a re-capture/test that would verify it. Rank the top few.
    Distinguish subjective taste from measured bugs and label uncertain observations as candidates.
@@ -118,6 +140,7 @@ mobile, desktop, or subsystem reports; update the report owning this feature, no
 tools/blueprint/
   README.md          # what each script does + how to run (template: templates/tools-README.md)
   sweep.mjs          # UI states, output matrix, perf, edge cases   (template: templates/sweep.mjs)
+  audit.mjs          # repo shape, routes, findings ledger         (template: templates/platform-audit.mjs)
   <feature>.mjs      # one script per feature pass                   (template: templates/feature.mjs)
   exports.mjs        # real outputs through the real UI, verified by an external tool
   mobile.mjs, walk.mjs (optional: phone layout, walkthrough recording)
@@ -181,14 +204,83 @@ Say in a comment that it's for automation.
   based on a file path or an agent's prose. Keep capture validity, visual review, and behavioural
   checks separate. That's how an edge-on wall drag bug was found that every check had passed.
 
+## Measurement integrity (measure, then prove the measure)
+
+A number is only evidence when you can prove it came from *this* code, in *this* environment, and
+that the check actually executed.
+
+- **Provenance binding.** Every report binds `{commit, branch, dirty, OS, node}`. A rebase, amend or
+  cherry-pick invalidates prior evidence: re-run, or mark the old numbers "carried over" with the
+  commit they came from. Never present stale numbers as current.
+- **Three-state results: `pass | fail | blocked`.** A CI timeout, missing credential, unreachable
+  service or skipped probe is **blocked** — never collapsed into `pass` or `fail`. Tiles and tables
+  count all three.
+- **Baseline-diff before attribution.** On a dirty tree or an OS-noisy host, compare against a clean
+  `HEAD` baseline and report `N dirty-only failures` separately. Do not blame the product for
+  failures that vanish on clean code.
+- **Comparator self-test.** Prove polarity on synthetic better/worse inputs before trusting a diff.
+  When the meter and the ledger disagree on multipliers, show both side-by-side with their source.
+- **Gate-execution proof.** A smoke or gate step passes only when output proves the probe ran — an
+  HTTP status, parsed JSON, a rendered window — not merely exit code 0.
+- **Deployed-artifact & packaged-app verification.** Verify the live served bytes (`/version.json`,
+  chunk symbols, service-worker staleness) and a real packaged-app launch (`(pid, window_id)` plus
+  renderer loaded). Repo state and fuse config do not prove the shipped artifact.
+- **Environment & Windows/WSL parity.** If a repo is POSIX-tested, native-Windows path/shell
+  failures are environment, not regressions: run in a WSL/Linux mirror, normalize path separators,
+  avoid Windows dynamic/WinNAT port collisions, and re-run timeouts in isolation before calling
+  them flakes.
+
+Full protocol: [references/measurement-and-deploy.md](references/measurement-and-deploy.md).
+
+## Evidence hygiene: reuse, fixtures, single-run proof
+
+- **Reuse the existing Blueprint.** If `docs/blueprint/<project>-blueprint.html` exists, write new
+  evidence to `tools/blueprint/` and `blueprint-out/` and update that report. Do not spawn parallel
+  `.qa/` directories or ad-hoc `scripts/eval-*` silos.
+- **Single-run final evidence.** The final gallery comes from **one run ID**. Never stitch `iter2` +
+  `iter3` into one "final" evidence set; regenerate the whole set if a later fix changes inputs.
+- **Semantic fixtures, exact sizes.** Resolve fixtures by semantics (roles, data attributes, names),
+  never brittle pixel coordinates. Verify container-vs-element fit arithmetic; capture at production
+  sizes (sidebar, HUD, phone 390px), plus pre-hydration SSR and `prefers-reduced-motion` states.
+- **Force before/after for any user-visible diff.** Changed means changed: show matched BEFORE /
+  AFTER / DIFF, not a lone "after" shot.
+- **Self-review the rendered report.** Before shipping, open the HTML yourself: TOC links, mermaid
+  and SVG render, videos play, tables don't overflow, and 390px mobile is usable.
+
+## Team / wave passes
+
+Use waves when several agents can work without stepping on each other:
+
+1. **Parallel read-only audits** — inventory, repo shape, hot paths, findings. No writes.
+2. **Disjoint-file writers** — one owner per file; never two agents in the same file.
+3. **Serialized browser captures & shared build caches** — browsers and perf numbers do not overlap;
+   one capture lane at a time, one build cache writer.
+4. **One integrated gate on the final commit** — all checks run once, after integration.
+5. **Dispatch ledger** — record real `taskId`s (not `iter1`/`wave2` labels), owner, file scope,
+   status and the commit each result was produced from.
+
+Antigravity runs lanes with `/swarm`; T3 Code uses `delegate_task` (including cross-provider,
+vision-capable models). Details and handoff templates:
+[references/multi-agent-waves.md](references/multi-agent-waves.md).
+
+**Shared-tree non-interference.** Snapshot `git status --porcelain` before and after your work.
+Never `git stash`, `git clean`, reset, or clobber concurrent changes. If the tree is busy, use a
+worktree instead of a shared checkout.
+
+**Disk hygiene & retention.** `blueprint-out/` grows fast, especially across worktrees. Check free
+space before large captures, and prune superseded raw runs only after curated media is updated and
+published in `docs/blueprint/media/`.
+
 ## Feature pass, step by step
 
 1. Read the feature's code and list every promise it makes: behaviours, limits, guard rails, persistence,
    undo, export/output, phone layout, perf.
 2. Write `tools/blueprint/<feature>.mjs` from `templates/feature.mjs`, with one check per promise. Include
    the unhappy paths: clamping, refusals, locked items, junk in saved files, cancel/undo.
-3. Run it. **A failing check is a finding, not a test to delete.** Decide whether the bug is in the product
-   or the test, fix it, and log it for "Fixed in this pass" (issue / cause / fix). Keep going until it's green.
+3. Run it. **A failing check is a finding, not a test to delete.** Red-triage every failure before
+   touching code: classify it as a **product bug**, a **stale assertion** (the behaviour changed on
+   purpose), or a **runner-load flake**. Fix the right layer, and log it for "Fixed in this pass"
+   (issue / cause / fix). Keep going until it's green or honestly blocked.
 4. Run the existing sweeps too (`sweep`, `exports`, `mobile`) to catch regressions. Fix stale scripts, and
    say in the report that you fixed them.
 5. Run the repo's own unit and e2e tests and the build. Their counts go on the status tiles.
@@ -204,6 +296,8 @@ for a platform audit).
 Sections for the product flavour, in order (drop any that don't apply):
 1. **Status**: eyebrow with project · blueprint · date (and commit), a one-line headline, a lede, and
    KPI tiles (checks passed, unit/e2e counts, outputs verified, console errors, key perf numbers).
+   Add a **Shipped state & CI provenance** line: what is deployed, `{commit, branch, dirty, OS,
+   node}`, and the CI run/result.
 2. **Watch it**: the hero output plus a recorded walkthrough.
 3. **New in this pass** (feature pass): what shipped, a demo video, before/after, a UI tour, "how it
    works" bullets, and **honest limits**.
@@ -215,9 +309,14 @@ Sections for the product flavour, in order (drop any that don't apply):
 9. **Test results**: a table of area · check · measured · result (all checks from all reports), then a
    perf table of measure · value · how it was measured.
 10. **Fixed in this pass**: issue · cause · fix.
-11. **Roadmap**: tiers P1/P2/P3, each item with evidence (point at a screenshot or check) · approach ·
-    size (S/M/L). Mark shipped items `done`. End with a **"Not yet tested"** callout.
-12. **Run & reproduce**: exact commands, including every harness script.
+11. **Decisions ledger**: date · rule · guard test · commit. Why a guard exists, and what would
+    catch its removal.
+12. **Roadmap**: tiers P1/P2/P3, each item with evidence (point at a screenshot or check) · approach ·
+    size (S/M/L). Mark shipped items `done`. End with a **"Not yet tested / Not yet seen"** callout —
+    checks that never ran and states nobody looked at.
+13. **Wave/Iterations log**: run IDs, wave/pass owners, what each changed, and which final run the
+    evidence came from.
+14. **Run & reproduce**: exact commands, including every harness script.
 
 For the platform-audit flavour, use: at a glance (KPIs + severity bar + fix-first list), priority matrix
 (severity × effort), system map (SVG), growth, codebase shape, one section per risky subsystem with
@@ -233,10 +332,13 @@ findings explorer, and corrections to older blueprints.
 
 ## Publishing
 
-Publishing is optional and requires the user's permission. Without Artifact tools, deliver the
-local HTML + media and exact viewing commands. Never fabricate an Artifact URL or substitute an
-unrequested deployment. If the existing published source cannot be read, preserve the repo source
-and flag the possible sync gap before a future publish.
+**Local HTML + media is a complete delivery.** `docs/blueprint/<project>-blueprint.html` plus
+`docs/blueprint/media/` — opened directly or via a host preview (`html_preview` / `html_render` in
+T3 Code, or the editor's file preview) — is a finished blueprint. Publishing is an optional extra
+that requires the user's permission. Without Artifact tools, deliver the local page and exact
+viewing commands. Never fabricate an Artifact URL or substitute an unrequested deployment. If the
+existing published source cannot be read, preserve the repo source and flag the possible sync gap
+before a future publish.
 
 - **First publish**: `Artifact` publish with `file_path` = the HTML, `files` = every media file
   (`{"media/x.jpg": "docs/blueprint/media/x.jpg", …}`), an `icon` (e.g. `blueprint`) and a one-sentence
@@ -253,6 +355,8 @@ and flag the possible sync gap before a future publish.
 - `templates/sweep.mjs`: a product sweep skeleton (ready check, UI states, output matrix, perf, edge
   cases, phone width, JSON report).
 - `templates/feature.mjs`: a feature-pass skeleton (promise-per-check, unhappy paths, export compare).
+- `templates/platform-audit.mjs`: a platform-audit skeleton (repo shape, routes, LOC, git growth,
+  hot paths, findings ledger with severity/effort/evidence).
 - `templates/blueprint.html`: the report skeleton with every section above and themeable tokens.
 - `templates/tools-README.md`: the README for `tools/blueprint/`.
 - `scripts/media.py`: `sheet` (grid/contact sheet with labels), `pair` (before/after), `strip` (frames of
@@ -263,3 +367,7 @@ and flag the possible sync gap before a future publish.
   explicit provider-review opt-in, matched comparisons, and source-bound finding history.
 - `references/visual-improvement-loop.md`: the screenshot → review → findings → fix → re-capture
   workflow, with reproducible commands and clear completion gates.
+- `references/measurement-and-deploy.md`: provenance binding, three-state results, baseline diffs,
+  comparator self-tests, gate-execution proof, deployed-artifact and packaged-app verification.
+- `references/multi-agent-waves.md`: wave planning, file ownership, dispatch ledger, shared-tree
+  hygiene, and cross-provider handoffs (Antigravity `/swarm`, T3 `delegate_task`).

@@ -15,12 +15,20 @@ from PIL import Image, ImageDraw, ImageFont
 BG = (15, 17, 21)
 INK = (232, 234, 240)
 
+FONT_CANDIDATES = [
+    "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/segoeui.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
 def font(size):
-    for f in ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc",
-              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]:
+    for f in FONT_CANDIDATES:
         try: return ImageFont.truetype(f, size)
         except OSError: pass
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1 has no sized default font
+        return ImageFont.load_default()
 
 def opt(args, name, default):
     if name in args:
@@ -50,17 +58,45 @@ def grid(images, cols, h, labels, pad=12):
 def save(im, path, maxw=1800):
     im.thumbnail((maxw, maxw * 4)); im.save(path, quality=84, optimize=True); print(path, im.size)
 
+def need(args, count, usage):
+    if len(args) < count:
+        raise SystemExit(f"media.py: {usage}")
+
 def main(a):
+    if not a:
+        raise SystemExit(__doc__)
     cmd = a.pop(0)
     if cmd == "web":
-        m = int(opt(a, "--max", 1600)); im = Image.open(a[0]).convert("RGB"); im.thumbnail((m, m)); im.save(a[1], quality=84, optimize=True); print(a[1], im.size)
+        try:
+            m = int(opt(a, "--max", 1600))
+        except ValueError:
+            raise SystemExit("media.py: web --max must be an integer") from None
+        need(a, 2, "web needs IN.png OUT.jpg [--max 1600]")
+        im = Image.open(a[0]).convert("RGB"); im.thumbnail((m, m)); im.save(a[1], quality=84, optimize=True); print(a[1], im.size)
     elif cmd in ("sheet", "pair"):
         labels = opt(a, "--labels", "Before|After" if cmd == "pair" else "")
-        cols = int(opt(a, "--cols", 2 if cmd == "pair" else 3)); h = int(opt(a, "--h", 900))
+        try:
+            cols = int(opt(a, "--cols", 2 if cmd == "pair" else 3)); h = int(opt(a, "--h", 900))
+        except ValueError:
+            raise SystemExit(f"media.py: {cmd} --cols/--h must be integers") from None
+        if cmd == "pair":
+            need(a, 3, "pair needs OUT.jpg BEFORE.png AFTER.png [--labels \"Before|After\"]")
+            if len(a) != 3:
+                raise SystemExit(f"media.py: pair takes exactly two source images, got {len(a) - 1}")
+        else:
+            need(a, 2, "sheet needs OUT.jpg A.png [B.png ...] [--cols 3] [--h 900] [--labels \"a|b|c\"]")
         out, files = a[0], a[1:]
-        save(grid([Image.open(p) for p in files], cols, h, labels.split("|") if labels else None), out)
+        label_list = labels.split("|") if labels else None
+        if label_list and len(label_list) < len(files):
+            raise SystemExit(f"media.py: {cmd} --labels has {len(label_list)} label(s) for {len(files)} image(s)")
+        save(grid([Image.open(p) for p in files], cols, h, label_list), out)
     elif cmd == "strip":
-        h = int(opt(a, "--h", 640)); out, video, times = a[0], a[1], a[2:]
+        try:
+            h = int(opt(a, "--h", 640))
+        except ValueError:
+            raise SystemExit("media.py: strip --h must be an integer") from None
+        need(a, 3, "strip needs OUT.jpg VIDEO.mp4 0.5 2 4 [--h 640]")
+        out, video, times = a[0], a[1], a[2:]
         with tempfile.TemporaryDirectory() as tmp:
             frames = []
             for i, t in enumerate(times):
@@ -69,12 +105,11 @@ def main(a):
                 frames.append(Image.open(p).copy())
             save(grid(frames, len(frames), h, [f"{t}s" for t in times]), out, maxw=2400)
     elif cmd == "mp4":
-        w = opt(a, "--w", "540")
+        w = opt(a, "--w", "540"); need(a, 2, "mp4 needs IN.mp4 OUT.mp4 [--w 540]")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", a[0], "-vf", f"scale={w}:-2", "-c:v", "libx264", "-crf", "26", "-preset", "slow",
                         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", a[1]], check=True); print(a[1])
     else:
-        print(__doc__); sys.exit(1)
+        raise SystemExit(__doc__)
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2: print(__doc__); sys.exit(1)
     main(sys.argv[1:])

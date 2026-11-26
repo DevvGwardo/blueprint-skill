@@ -45,6 +45,17 @@ class WorkflowTests(unittest.TestCase):
                     visual_blueprint.workflow(args)
                 provider.assert_not_called()
 
+    def test_relative_report_resolves_against_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            report = fixture(repo, "relative")
+            args = SimpleNamespace(repo=repo, report=Path("data/relative.json"), reviewer="manual",
+                                   review_json=None, baseline=None, previous_review=None,
+                                   label="relative", review_dir=None)
+            result = visual_blueprint.workflow(args)
+            self.assertEqual(Path(result["captureReport"]), report.resolve())
+            self.assertEqual(result["status"], "review_pending")
+
     def test_tracking_never_marks_missing_or_unmatched_findings_resolved(self):
         previous = {"findings": [{"id": "V1", "key": "eyes"}, {"id": "V2", "key": "poses"}]}
         frame = {"id": "clip-test-0", "sha256": "a" * 64}

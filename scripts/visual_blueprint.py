@@ -12,7 +12,8 @@ import visual_evidence
 
 
 def run(args, cwd, timeout):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{Path(args[0]).name} failed ({result.returncode}): {result.stderr[-2000:]} {result.stdout[-2000:]}")
     return result.stdout
@@ -42,11 +43,14 @@ def workflow(args):
         raise ValueError("--previous-review requires its matched --baseline capture report")
     if getattr(args, "review_dir", None):
         out = args.review_dir.resolve()
-        summary = json.loads((out / "evidence.json").read_text())
+        summary = json.loads((out / "evidence.json").read_text(encoding="utf-8"))
         report_path = Path(summary["captureReport"])
         visual_evidence.validate_evidence(summary)
     elif args.report:
-        report_path = args.report.resolve()
+        report = args.report
+        if repo and not report.is_absolute():
+            report = repo / report
+        report_path = report.resolve()
     else:
         if not shutil.which("node"):
             raise ValueError("Node unavailable")
@@ -61,7 +65,7 @@ def workflow(args):
         raise ValueError("This capture already has an imported review; preserve it instead of overwriting or spending another model call")
     previous = args.previous_review.resolve() if args.previous_review else None
     prompt = visual_evidence.review_prompt(out, previous)
-    (out / "review-prompt.txt").write_text(prompt)
+    (out / "review-prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
     result = {"status": "review_pending", "captureReport": str(report_path), "reviewDir": str(out),
               "gallery": str(out / "index.html"), "images": summary["imageCount"],
               "sheets": len(summary["assets"]), "visualReview": "pending"}
@@ -71,7 +75,7 @@ def workflow(args):
             # This flag is the explicit opt-in to provider-backed image review, never capture.
             attempt = out / f"review-attempt-{uuid4()}"
             attempt.mkdir()
-            (attempt / "review-prompt.txt").write_text(prompt)
+            (attempt / "review-prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
             responses = []
             for index in range(0, len(summary["assets"]), 10):
                 assets = summary["assets"][index:index + 10]
@@ -80,14 +84,15 @@ def workflow(args):
                            "--print-timeout", "240s", "--output-format", "json", "-p", batch_prompt],
                           repo or report_path.parent, 270)
                 batch_path = attempt / f"agy-response-{index // 10:02d}.json"
-                batch_path.write_text(raw)
+                batch_path.write_text(raw, encoding="utf-8", newline="\n")
                 response = visual_evidence.parse_response(json.loads(raw))
                 if set(response.get("reviewedSheets", [])) != {asset["sheet"] for asset in assets}:
                     raise ValueError(f"Batch {index // 10} did not review its exact assigned sheets")
                 responses.append(response)
             response_path = attempt / "agy-response-merged.json"
             response_path.write_text(json.dumps(visual_evidence.merge_reviews(
-                responses, {asset["sheet"] for asset in summary["assets"]}), indent=2))
+                responses, {asset["sheet"] for asset in summary["assets"]}), indent=2),
+                encoding="utf-8", newline="\n")
         if response_path:
             review, target = visual_evidence.import_review(response_path, out, previous)
             result.update(visualReview=review["visualReview"], review=str(target),
@@ -95,7 +100,8 @@ def workflow(args):
             result["status"] = "reviewed" if review["visualReview"] == "reviewed" else "review_incomplete"
     except (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError) as error:
         result.update(status="review_blocked", visualReview="blocked", error=str(error))
-    (out / "workflow.json").write_text(json.dumps(result, indent=2) + "\n")
+    (out / "workflow.json").write_text(json.dumps(result, indent=2) + "\n",
+                                       encoding="utf-8", newline="\n")
     return result
 
 

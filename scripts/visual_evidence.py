@@ -2,6 +2,7 @@
 """Validate captured pixels and build contact sheets, sampled GIFs, and before/after pairs."""
 import argparse
 from collections import defaultdict
+from contextlib import contextmanager
 import hashlib
 import html
 from io import BytesIO
@@ -9,20 +10,72 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from uuid import uuid4
 
-from PIL import Image, ImageChops, ImageDraw, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
+
+
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                    *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+REJECTED_CAPTURE_STATUS = {"failed", "blocked", "partial"}
+SEVERITIES = {"high", "medium", "low"}
+FONT_CANDIDATES = [
+    "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/segoeui.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def caption_font(size):
+    """Scalable caption font with a Windows/macOS/Linux fallback chain."""
+    for candidate in FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1 has no sized default font
+        return ImageFont.load_default()
+
+
+def url_path(path, start=None):
+    """Forward-slash relative path for HTML src/href attributes (Windows-safe)."""
+    text = os.path.relpath(path, start) if start is not None else str(path)
+    return Path(text).as_posix()
+
+
+def validate_run_id(run):
+    if not isinstance(run, str) or not RUN_ID.fullmatch(run):
+        raise ValueError("Report needs a safe unique run ID")
+    if run[-1] in ". ":
+        raise ValueError("Run ID cannot end with a dot or space")
+    if run.split(".", 1)[0].upper() in WINDOWS_RESERVED:
+        raise ValueError(f"Run ID {run!r} is a reserved Windows device name; choose another")
+
+
+@contextmanager
+def fresh_run_dir(out):
+    """Create a review directory atomically; remove partial output if assembly fails."""
+    out.mkdir(parents=True, exist_ok=False)
+    try:
+        yield out
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
 
 
 def load_frames(report_path, report_bytes=None):
     report = json.loads(report_path.read_bytes() if report_bytes is None else report_bytes)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", report.get("run", "")):
-        raise ValueError("Report needs a safe unique run ID")
+    validate_run_id(report.get("run", ""))
     entries = report.get("screenshots", [])
     if not entries:
         raise ValueError("No screenshots: a preflight-only report is not visual evidence")
-    if report.get("captureStatus", report.get("status")) == "failed":
-        raise ValueError("Capture failed; preserve partial images but do not accept complete coverage")
+    status = report.get("captureStatus", report.get("status"))
+    if isinstance(status, str) and status.strip().lower() in REJECTED_CAPTURE_STATUS:
+        raise ValueError(f"Capture status {status!r} is not complete evidence; preserve partial images but do not accept coverage")
     frames, ids = [], set()
     for entry in entries:
         if entry["id"] in ids:
@@ -118,11 +171,13 @@ def sheet(frames, target, cols=3):
     rows = (len(frames) + cols - 1) // cols
     canvas = Image.new("RGB", (cols * cell_w, rows * (cell_h + caption)), "#151519")
     draw = ImageDraw.Draw(canvas)
+    label_font = caption_font(18)
     for index, frame in enumerate(frames):
         image = frame["image"].copy()
         image.thumbnail((cell_w - 12, cell_h - 12))
         x, y = (index % cols) * cell_w, (index // cols) * (cell_h + caption)
-        draw.text((x + 8, y + 8), f'{frame["id"]} / {frame.get("timeMs", 0)}ms', fill="white")
+        draw.text((x + 8, y + 7), f'{frame["id"]} / {frame.get("timeMs", 0)}ms',
+                  fill="white", font=label_font)
         canvas.paste(image, (x + (cell_w - image.width) // 2, y + caption + (cell_h - image.height) // 2))
     canvas.save(target)
 
@@ -146,113 +201,117 @@ def build(report_path, baseline=None):
             if before["image"].size != frame["image"].size or before.get("timeMs") != frame.get("timeMs"):
                 raise ValueError(f'Baseline dimensions/timing differ: {frame["id"]}')
     out = report_path.parent.parent / "review" / report["run"]
-    out.mkdir(parents=True, exist_ok=False)
-    groups = defaultdict(list)
-    for frame in frames:
-        groups[frame["group"]].append(frame)
-    assets, comparisons, motion = [], [], []
-    for index, (group, members) in enumerate(groups.items()):
-        png = out / f"sheet-{index:02d}.png"
-        sheet(members, png)
-        assets.append({"group": group, "sheet": str(png), "frames": len(members),
-                       "imageIds": [frame["id"] for frame in members], "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
-        if members[0]["kind"] in {"clip", "reaction", "transition", "flight"}:
-            unique = len({hashlib.sha256(f["image"].tobytes()).hexdigest() for f in members})
-            motion.append({"group": group, "uniqueFrames": unique, "sampledFrames": len(members),
-                           "needsReview": unique <= 1})
-            gif = out / f"motion-{index:02d}.gif"
-            previews = []
-            for frame in members:
-                image = frame["image"].copy()
-                image.thumbnail((640, 300))
-                previews.append(image)
-            delays = [max(20, b["timeMs"] - a["timeMs"]) for a, b in zip(members, members[1:])]
-            previews[0].save(gif, save_all=True, append_images=previews[1:],
-                             duration=delays + [400], loop=0, disposal=2)
-            assets[-1]["sampledGif"] = str(gif)
-    for theme in ["dark", "light"]:
-        crops = []
+    with fresh_run_dir(out) as out:
+        groups = defaultdict(list)
         for frame in frames:
-            if frame["kind"] != "pose" or not frame["id"].endswith(f"-{theme}"):
-                continue
-            for region in frame.get("subjectRegions", []):
-                if region["sizeCssPx"] > 40:
+            groups[frame["group"]].append(frame)
+        assets, comparisons, motion = [], [], []
+        for index, (group, members) in enumerate(groups.items()):
+            png = out / f"sheet-{index:02d}.png"
+            sheet(members, png)
+            assets.append({"group": group, "sheet": str(png), "frames": len(members),
+                           "imageIds": [frame["id"] for frame in members], "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
+            if members[0]["kind"] in {"clip", "reaction", "transition", "flight"}:
+                unique = len({hashlib.sha256(f["image"].tobytes()).hexdigest() for f in members})
+                motion.append({"group": group, "uniqueFrames": unique, "sampledFrames": len(members),
+                               "needsReview": unique <= 1})
+                gif = out / f"motion-{index:02d}.gif"
+                previews = []
+                for frame in members:
+                    image = frame["image"].copy()
+                    image.thumbnail((640, 300))
+                    previews.append(image)
+                delays = [max(20, b["timeMs"] - a["timeMs"]) for a, b in zip(members, members[1:])]
+                previews[0].save(gif, save_all=True, append_images=previews[1:],
+                                 duration=delays + [400], loop=0, disposal=2)
+                assets[-1]["sampledGif"] = str(gif)
+        for theme in ["dark", "light"]:
+            crops = []
+            for frame in frames:
+                if frame["kind"] != "pose" or not frame["id"].endswith(f"-{theme}"):
                     continue
-                x, y, w, h = (region[k] for k in ["x", "y", "width", "height"])
-                crop = frame["image"].crop((x, y, x + w, y + h)).resize((240, 240), Image.Resampling.NEAREST)
-                crops.append({**frame, "id": f'{frame["id"]}-{region["sizeCssPx"]}px-zoom',
-                              "image": crop})
-        if crops:
-            png = out / f"small-size-{theme}.png"
-            sheet(crops, png)
-            assets.append({"group": f"small-size-{theme} (nearest-neighbor inspection zoom)",
-                           "sheet": str(png), "frames": len(crops),
-                           "imageIds": sorted({f["id"].rsplit("-", 2)[0] for f in crops}),
-                           "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
-    comparison_images, paired_groups = [], defaultdict(list)
-    if old is not None:
-        for index, frame in enumerate(frames):
-            before = old[frame["id"]]
-            diff = ImageChops.difference(before["image"], frame["image"])
-            mean = sum(ImageStat.Stat(diff).mean) / 3
-            comparisons.append({"id": frame["id"], "meanAbsoluteDiff255": mean,
-                                "maxDifference255": max(hi for _, hi in diff.getextrema()),
-                                "differenceBounds": diff.getbbox(),
-                                "beforeSha256": before["sha256"], "afterSha256": frame["sha256"]})
-            if mean > 0:
-                png = out / f"compare-{index:03d}.png"
-                sheet([{**before, "id": f'BEFORE {frame["id"]}'},
-                       {**frame, "id": f'AFTER {frame["id"]}'},
-                       {**frame, "id": f'DIFF {frame["id"]}', "image": diff}], png)
-                comparison_images.append({"imageId": frame["id"], "panel": str(png),
-                                          "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
-                paired_groups[frame["group"]].extend([
-                    {**before, "id": f'BEFORE {frame["id"]}'}, {**frame, "id": f'AFTER {frame["id"]}'},
-                    {**frame, "id": f'DIFF {frame["id"]}', "image": diff}])
-        for index, (group, paired) in enumerate(paired_groups.items()):
-            png = out / f"comparison-group-{index:02d}.png"
-            sheet(paired, png)
-            assets.append({"group": f"Matched BEFORE / AFTER / DIFF: {group}", "sheet": str(png),
-                           "frames": len(paired), "imageIds": [f["id"].removeprefix("AFTER ") for f in paired if f["id"].startswith("AFTER ")],
-                           "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
-    summary = {
-        "evidenceVersion": 2, "captureBinding": binding,
-        "captureReport": str(report_path), "run": report["run"], "status": "evidence_ready",
-        "imageCount": len(frames), "assets": assets, "motion": motion, "comparisons": comparisons,
-        "comparisonImages": comparison_images,
-        "visualReview": "pending", "findings": [], "reviewedImageIds": [],
-        "limits": report.get("limits", []), "character": report.get("character"), "measurements": metrics,
-        "baselineCaptureReport": str(baseline) if baseline else None,
-        "baselineBinding": baseline_binding if baseline else None,
-    }
-    validate_evidence(summary)
-    (out / "evidence.json").write_text(json.dumps(summary, indent=2) + "\n")
-    cards = []
-    for asset in assets:
-        title = html.escape(asset["group"])
-        media = f'<a href="{Path(asset["sheet"]).name}"><img src="{Path(asset["sheet"]).name}" loading="lazy"></a>'
-        if asset.get("sampledGif"):
-            media += f'<img src="{Path(asset["sampledGif"]).name}" loading="lazy">'
-        cards.append(f"<section><h2>{title}</h2>{media}</section>")
-    (out / "index.html").write_text(
-        '<!doctype html><meta charset="utf-8"><title>Blueprint visual evidence</title>'
-        '<style>body{background:#151519;color:#eee;font:16px system-ui;margin:32px}'
-        'img{max-width:100%;display:block;margin:12px 0}section{margin-bottom:48px}</style>'
-        f'<h1>{html.escape(report["run"])}</h1><p>{len(frames)} validated captured images. '
-        '<!-- visual-review:start -->Visual review pending.<!-- visual-review:end --> '
-        'Sampled GIFs are not live recordings; fixtures are not native UI proof.</p>'
-        + "".join(cards)
-    )
-    return summary, out
+                for region in frame.get("subjectRegions", []):
+                    if region["sizeCssPx"] > 40:
+                        continue
+                    x, y, w, h = (region[k] for k in ["x", "y", "width", "height"])
+                    crop = frame["image"].crop((x, y, x + w, y + h)).resize((240, 240), Image.Resampling.NEAREST)
+                    crops.append({**frame, "id": f'{frame["id"]}-{region["sizeCssPx"]}px-zoom',
+                                  "image": crop})
+            if crops:
+                png = out / f"small-size-{theme}.png"
+                sheet(crops, png)
+                assets.append({"group": f"small-size-{theme} (nearest-neighbor inspection zoom)",
+                               "sheet": str(png), "frames": len(crops),
+                               "imageIds": sorted({f["id"].rsplit("-", 2)[0] for f in crops}),
+                               "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
+        comparison_images, paired_groups = [], defaultdict(list)
+        if old is not None:
+            for index, frame in enumerate(frames):
+                before = old[frame["id"]]
+                diff = ImageChops.difference(before["image"], frame["image"])
+                mean = sum(ImageStat.Stat(diff).mean) / 3
+                comparisons.append({"id": frame["id"], "meanAbsoluteDiff255": mean,
+                                    "maxDifference255": max(hi for _, hi in diff.getextrema()),
+                                    "differenceBounds": diff.getbbox(),
+                                    "beforeSha256": before["sha256"], "afterSha256": frame["sha256"]})
+                if mean > 0:
+                    png = out / f"compare-{index:03d}.png"
+                    sheet([{**before, "id": f'BEFORE {frame["id"]}'},
+                           {**frame, "id": f'AFTER {frame["id"]}'},
+                           {**frame, "id": f'DIFF {frame["id"]}', "image": diff}], png)
+                    comparison_images.append({"imageId": frame["id"], "panel": str(png),
+                                              "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
+                    paired_groups[frame["group"]].extend([
+                        {**before, "id": f'BEFORE {frame["id"]}'}, {**frame, "id": f'AFTER {frame["id"]}'},
+                        {**frame, "id": f'DIFF {frame["id"]}', "image": diff}])
+            for index, (group, paired) in enumerate(paired_groups.items()):
+                png = out / f"comparison-group-{index:02d}.png"
+                sheet(paired, png)
+                assets.append({"group": f"Matched BEFORE / AFTER / DIFF: {group}", "sheet": str(png),
+                               "frames": len(paired), "imageIds": [f["id"].removeprefix("AFTER ") for f in paired if f["id"].startswith("AFTER ")],
+                               "sha256": hashlib.sha256(png.read_bytes()).hexdigest()})
+        summary = {
+            "evidenceVersion": 2, "captureBinding": binding,
+            "captureReport": str(report_path), "run": report["run"], "status": "evidence_ready",
+            "imageCount": len(frames), "assets": assets, "motion": motion, "comparisons": comparisons,
+            "comparisonImages": comparison_images,
+            "visualReview": "pending", "findings": [], "reviewedImageIds": [],
+            "limits": report.get("limits", []), "character": report.get("character"), "measurements": metrics,
+            "baselineCaptureReport": str(baseline) if baseline else None,
+            "baselineBinding": baseline_binding if baseline else None,
+        }
+        validate_evidence(summary)
+        (out / "evidence.json").write_text(json.dumps(summary, indent=2) + "\n",
+                                           encoding="utf-8", newline="\n")
+        cards = []
+        for asset in assets:
+            title = html.escape(asset["group"])
+            url = html.escape(url_path(asset["sheet"], out), quote=True)
+            media = f'<a href="{url}"><img src="{url}" loading="lazy"></a>'
+            if asset.get("sampledGif"):
+                gif_url = html.escape(url_path(asset["sampledGif"], out), quote=True)
+                media += f'<img src="{gif_url}" loading="lazy">'
+            cards.append(f"<section><h2>{title}</h2>{media}</section>")
+        (out / "index.html").write_text(
+            '<!doctype html><meta charset="utf-8"><title>Blueprint visual evidence</title>'
+            '<style>body{background:#151519;color:#eee;font:16px system-ui;margin:32px}'
+            'img{max-width:100%;display:block;margin:12px 0}section{margin-bottom:48px}</style>'
+            f'<h1>{html.escape(report["run"])}</h1><p>{len(frames)} validated captured images. '
+            '<!-- visual-review:start -->Visual review pending.<!-- visual-review:end --> '
+            'Sampled GIFs are not live recordings; fixtures are not native UI proof.</p>'
+            + "".join(cards),
+            encoding="utf-8", newline="\n"
+        )
+        return summary, out
 
 
 def review_prompt(out, previous_review=None, assets=None):
-    summary = json.loads((out / "evidence.json").read_text())
+    summary = json.loads((out / "evidence.json").read_text(encoding="utf-8"))
     assets = summary["assets"] if assets is None else assets
     images = "\n".join(asset["sheet"] for asset in assets)
     previous = ""
     if previous_review:
-        data = json.loads(previous_review.read_text())
+        data = json.loads(previous_review.read_text(encoding="utf-8"))
         available = {name for asset in assets for name in asset.get("imageIds", [])}
         items = [f for f in active_findings(data).values() if available.intersection(f.get("imageIds", []))]
         # Keep the handoff bounded: old paths/hashes are validated by the importer, not the model.
@@ -313,7 +372,7 @@ def active_findings(review, seen=None):
                 if not parent or str(Path(parent).resolve()) in seen:
                     raise ValueError("Incomplete legacy finding history; full previous issue records are required")
                 parent = Path(parent).resolve()
-                ancestors = active_findings(json.loads(parent.read_text()), seen | {str(parent)})
+                ancestors = active_findings(json.loads(parent.read_text(encoding="utf-8")), seen | {str(parent)})
             record = {**ancestors.get(key, {}), **record}
         if not required <= record.keys():
             raise ValueError("Incomplete legacy finding history; full previous issue records are required")
@@ -384,9 +443,14 @@ def merge_reviews(responses, expected):
             raise ValueError("Batch references unknown sheets")
         reviewed.update(sheets)
         for finding in response.get("findings", []):
-            key = finding.get("key", finding["id"])
+            image_ids = finding.get("imageIds")
+            if not isinstance(image_ids, list) or not image_ids:
+                raise ValueError("Every merged finding requires image IDs")
+            key = finding.get("key") or finding.get("id")
+            if not key:
+                raise ValueError("Every merged finding requires an id or key")
             if key in findings:
-                findings[key]["imageIds"] = sorted(set(findings[key]["imageIds"]) | set(finding["imageIds"]))
+                findings[key]["imageIds"] = sorted(set(findings[key]["imageIds"]) | set(image_ids))
             else:
                 findings[key] = dict(finding)
         for item in response.get("rechecks", []):
@@ -421,8 +485,8 @@ def import_review(response_path, out, previous_review=None):
 
 
 def _import_review(response_path, out, previous_review=None):
-    response = parse_response(json.loads(response_path.read_text()))
-    summary = json.loads((out / "evidence.json").read_text())
+    response = parse_response(json.loads(response_path.read_text(encoding="utf-8")))
+    summary = json.loads((out / "evidence.json").read_text(encoding="utf-8"))
     known_sheets = {asset["sheet"] for asset in summary["assets"]}
     frames = validate_evidence(summary)
     reviewed = response.get("reviewedSheets", [])
@@ -430,6 +494,11 @@ def _import_review(response_path, out, previous_review=None):
         raise ValueError("Reviewer references unknown sheets")
     if response["visualReview"] == "reviewed" and set(reviewed) != known_sheets:
         raise ValueError("Reviewer claimed complete review without listing every sheet")
+    not_reviewed = response.get("notReviewed", [])
+    if not isinstance(not_reviewed, list):
+        raise ValueError("notReviewed must be a list")
+    if response["visualReview"] == "reviewed" and not_reviewed:
+        raise ValueError("A complete review cannot report unreviewed items in notReviewed")
     by_id = {frame["id"]: frame for frame in frames}
     findings = response.get("findings", [])
     if not isinstance(findings, list):
@@ -441,6 +510,8 @@ def _import_review(response_path, out, previous_review=None):
         image_ids = finding.get("imageIds", [])
         if not isinstance(image_ids, list) or not image_ids or not all(isinstance(key, str) for key in image_ids) or not set(image_ids) <= set(by_id):
             raise ValueError("Every finding requires current-run source image IDs")
+        if finding.get("severity") not in SEVERITIES:
+            raise ValueError(f'Finding severity must be one of {sorted(SEVERITIES)}')
         if not all(isinstance(finding.get(key), str) and finding[key].strip()
                    for key in ["id", "severity", "observation", "proposedFix", "verification"]):
             raise ValueError("Finding is not actionable")
@@ -459,7 +530,7 @@ def _import_review(response_path, out, previous_review=None):
               "reviewedImageIds": sorted({key for asset in summary["assets"] if asset["sheet"] in reviewed
                                          for key in asset.get("imageIds", [])})}
     if previous_review:
-        previous = json.loads(previous_review.read_text())
+        previous = json.loads(previous_review.read_text(encoding="utf-8"))
         previous_binding = previous.get("captureBinding")
         read_capture(Path(previous["captureReport"]), previous_binding)
         matched = (previous_binding is not None and
@@ -469,7 +540,7 @@ def _import_review(response_path, out, previous_review=None):
         result["previousReview"] = str(previous_review)
     target = out / ("visual-review.json" if result["visualReview"] == "reviewed"
                     else f"visual-review-attempt-{uuid4()}.json")
-    with target.open("x") as file:
+    with target.open("x", encoding="utf-8", newline="\n") as file:
         json.dump(result, file, indent=2)
         file.write("\n")
     render_review(result, by_id, out, target.with_suffix(".html"))
@@ -480,7 +551,7 @@ def render_review(result, by_id, out, target):
     sections = []
     for finding in result["findings"]:
         evidence = "".join(
-            f'<figure><img src="{html.escape(os.path.relpath(by_id[key]["path"], out), quote=True)}">'
+            f'<figure><img src="{html.escape(url_path(by_id[key]["path"], out), quote=True)}">'
             f'<figcaption>{html.escape(key)} · {by_id[key].get("timeMs", 0)}ms · '
             f'{by_id[key]["sha256"][:12]}</figcaption></figure>' for key in finding["imageIds"]
         )
@@ -499,14 +570,16 @@ def render_review(result, by_id, out, target):
         f'<h1>Visual review: {html.escape(result["visualReview"])}</h1>'
         '<p>Image-bound model findings, not confirmed product bugs. Check intent and integration '
         'before changing the product. History statuses are visual judgments; product fixes and tests are recorded separately.</p>'
-        + (f'<h2>Finding history</h2><ul>{ledger}</ul>' if ledger else "") + "".join(sections)
+        + (f'<h2>Finding history</h2><ul>{ledger}</ul>' if ledger else "") + "".join(sections),
+        encoding="utf-8", newline="\n"
     )
     index = out / "index.html"
     status = (f'Visual review: {html.escape(result["visualReview"])}. '
-              f'<a href="{target.name}">Open image-bound findings</a>.')
+              f'<a href="{html.escape(url_path(target, out), quote=True)}">Open image-bound findings</a>.')
     index.write_text(re.sub(
         r"(?<=<!-- visual-review:start -->).*?(?=<!-- visual-review:end -->)",
-        lambda _: status, index.read_text(), flags=re.DOTALL))
+        lambda _: status, index.read_text(encoding="utf-8"), flags=re.DOTALL),
+        encoding="utf-8", newline="\n")
 
 
 def main():
