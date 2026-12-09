@@ -1,9 +1,8 @@
 ---
 name: blueprint
-description: Build reproducible product and platform evidence reports.
-version: 1.4.0
+description: Load when asked to run it through the blueprint, make/update/refresh a blueprint, or audit a repo with screenshots plus a docs/blueprint report. Not for UI themes named blueprint grid.
+version: 1.4.1
 triggers:
-  - blueprint
   - run it through the blueprint
   - run this through the blueprint
   - make a blueprint
@@ -34,7 +33,7 @@ A blueprint is two things that ship together:
 The point is trust: someone reading the page can see what the project does, how it's built, what was
 tested and what failed, what got fixed, and what to do next. The repo can regenerate all of it.
 
-If the user has earlier blueprints (other repos with `docs/blueprint/`), read one before writing a
+If the user has earlier blueprints (other repos with `docs/blueprint/` or `docs/blueprints/`), read one before writing a
 new page and match its depth. The two flavours below describe what each kind contains.
 
 ## Host & agent compatibility
@@ -62,8 +61,9 @@ Report unavailable capabilities as blocked, not passed.
   `scripts/visual_blueprint.py` runs capture→gallery→opt-in review→finding history in one command.
 - Native desktop windows (optional): any screenshot driver that can target an exact
   `(pid, window_id)`, such as `cua-driver`. Run it on the host machine, not inside a VM/container.
-- Windows: use PowerShell equivalents (`py -3`, `$env:BLUEPRINT`); for POSIX-tested repos run the
-  harness in a WSL/Linux mirror rather than treating native-Windows shell errors as product bugs.
+- Windows: use PowerShell equivalents (`py -3`, `$env:BLUEPRINT`). Capture screenshots natively first
+  (headless Playwright; no WSL before the first screenshot). Run POSIX-only test gates in WSL afterwards.
+  Native-Windows test failures are environment, not product bugs.
 
 **Where the pixels go** (pick one reviewer per pass and say which):
 
@@ -119,8 +119,9 @@ run, report exactly what was tried and blocked. Never replace real images with g
 | "run <feature> through the blueprint" / "tackle it … run it through the blueprint" | **Feature pass** | Add a harness script for the feature → run it *and* the existing sweeps (regressions) → fix what it finds → add a section to the report → republish at the same URL |
 | "update / refresh the blueprint" | **Refresh** | Re-run every script, re-measure every number, drop stale claims, republish |
 
-Always check first whether a blueprint exists: inspect `tools/blueprint/`, `docs/blueprint/`, and
-their README for a saved URL. If Artifact tools are available, also list titles containing
+Always check first whether a blueprint exists: inspect `tools/blueprint/`, every `docs/blueprint*/`
+directory (some repos use `docs/blueprints/`), and their README for a saved URL. Update the report you
+find there; never create `docs/blueprint/` beside an existing `docs/blueprints/`. If Artifact tools are available, also list titles containing
 "Blueprint". If one exists, you're in feature-pass or refresh mode. A repo can have separate
 mobile, desktop, or subsystem reports; update the report owning this feature, not a duplicate.
 
@@ -226,7 +227,8 @@ that the check actually executed.
   chunk symbols, service-worker staleness) and a real packaged-app launch (`(pid, window_id)` plus
   renderer loaded). Repo state and fuse config do not prove the shipped artifact.
 - **Environment & Windows/WSL parity.** If a repo is POSIX-tested, native-Windows path/shell
-  failures are environment, not regressions: run in a WSL/Linux mirror, normalize path separators,
+  failures are environment, not regressions: capture screenshots natively first, then run POSIX-only
+  test gates in a WSL/Linux mirror, normalize path separators,
   avoid Windows dynamic/WinNAT port collisions, and re-run timeouts in isolation before calling
   them flakes.
 
@@ -234,7 +236,7 @@ Full protocol: [references/measurement-and-deploy.md](references/measurement-and
 
 ## Evidence hygiene: reuse, fixtures, single-run proof
 
-- **Reuse the existing Blueprint.** If `docs/blueprint/<project>-blueprint.html` exists, write new
+- **Reuse the existing Blueprint.** If `docs/blueprint*/<project>-blueprint.html` exists, write new
   evidence to `tools/blueprint/` and `blueprint-out/` and update that report. Do not spawn parallel
   `.qa/` directories or ad-hoc `scripts/eval-*` silos.
 - **Single-run final evidence.** The final gallery comes from **one run ID**. Never stitch `iter2` +
